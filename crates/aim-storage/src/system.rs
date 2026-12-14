@@ -175,9 +175,7 @@ pub fn attach(
         }
         disk::detach(&a.device, PATIENCE)?;
     }
-    if let Some(parent) = mount.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
+    fs::create_dir_all(mount).map_err(|e| format!("{}: {e}", mount.display()))?;
     disk::attach(
         image,
         Attach {

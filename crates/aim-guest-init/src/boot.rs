@@ -128,6 +128,7 @@ pub struct BootOptions {
     pub gpu: Option<PathBuf>,
     pub vulkan: Option<PathBuf>,
     pub display: Option<PathBuf>,
+    pub phone_profile: Option<PathBuf>,
     pub trace: bool,
     /// Run mode: append every binder transaction to this file
     /// ([`trace_binder`]).
@@ -176,6 +177,7 @@ impl BootOptions {
             gpu: None,
             vulkan: None,
             display: None,
+            phone_profile: None,
             trace: false,
             binder_trace: None,
             binder_capture: Vec::new(),
@@ -361,6 +363,8 @@ pub struct Boot {
 
 /// `servicemanager` sets it once it serves calls.
 const SERVICEMANAGER_READY: &str = "servicemanager.ready";
+/// The vendor image delegates shell callbacks to its original SystemUI.
+const STOCK_SHELL: &str = "ro.vendor.aim.stock_shell";
 /// [`Boot::prepare`]'s error when a stop request ended it: a clean stop.
 pub const STOPPED_PREPARING: &str = "stop requested while the boot prepared";
 /// How long the display server may take to listen at its socket.
@@ -875,7 +879,14 @@ impl Boot {
             for (name, value) in crate::soc::properties() {
                 properties.init_set(name, &value);
             }
-            if let Some(density) = aim_host_display::density::main_display() {
+            let density = options
+                .phone_profile
+                .as_deref()
+                .map(aim_host_display::profile::read)
+                .transpose()?
+                .map(|p| p.density)
+                .or_else(aim_host_display::density::main_display);
+            if let Some(density) = density {
                 properties.init_set(aim_host_display::density::PROP, &density.to_string());
             }
         }
@@ -1117,7 +1128,9 @@ impl Boot {
             }
             // Android's notifications on the Mac, from the original
             // NotificationManagerService once it is published.
-            if let Some(display) = &options.display {
+            if let Some(display) = &options.display
+                && properties.property(STOCK_SHELL).as_deref() != Some("true")
+            {
                 let map = map.clone();
                 aim_services::notifications::Bridge::start(
                     server.driver(),
@@ -1488,7 +1501,7 @@ impl Boot {
     /// The native `IStatusBar` in SystemUI's place: once per boot, once
     /// servicemanager is ready. It follows system_server's restarts.
     fn start_status_bar(&mut self) {
-        if self.status_bar {
+        if self.status_bar || self.property(STOCK_SHELL).as_deref() == Some("true") {
             return;
         }
         if let (Some(server), Some(display)) = (&self.binder, &self.options.display) {

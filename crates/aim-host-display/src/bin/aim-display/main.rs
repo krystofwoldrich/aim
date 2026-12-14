@@ -1,4 +1,4 @@
-//! `aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--title TEXT] [--capture FILE] [--apps DIR]`
+//! `aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--phone-profile FILE] [--video-stream] [--capture-window FILE] [--refresh-rate HZ] [--title TEXT] [--capture FILE] [--apps DIR]`
 //!
 //! The display server (`docs/composer.md`): macOS windows showing the
 //! guest's display. It owns what must live on the host's main thread
@@ -16,7 +16,7 @@
 //!   (`docs/notifications.md`) and name the server's own windows.
 //!
 //! - **Headless mode** (`--mode headless`): a fixed-size display (1080x1920
-//!   by default), with a 60 Hz software clock and no windows or native UI.
+//!   by default), with a software clock (1 to 1000 Hz, default 60) and no native UI.
 //!
 //! The windows' input is the guest's evdev devices, listening sockets in
 //! `PATH.input` (`docs/input.md`), removed when the server quits (device
@@ -40,6 +40,8 @@ mod metal;
 mod notifications;
 mod nowplaying;
 mod panels;
+mod phone;
+mod phone_capture;
 mod sheets;
 mod shell;
 mod shim;
@@ -50,6 +52,7 @@ mod text_input;
 mod titlebar;
 mod toast;
 mod un;
+mod video;
 mod vsync;
 mod window;
 mod windows;
@@ -72,7 +75,7 @@ use stats::Stats;
 /// How long a present waits for its buffer's acquire fence.
 const ACQUIRE_TIMEOUT_MS: i32 = 3000;
 
-const USAGE: &str = "usage: aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--title TEXT] [--capture FILE] [--apps DIR]";
+const USAGE: &str = "usage: aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--phone-profile FILE] [--video-stream] [--capture-window FILE] [--refresh-rate HZ] [--title TEXT] [--capture FILE] [--apps DIR]";
 
 struct Client {
     /// Events go out on the connection the guest reads.
@@ -108,6 +111,7 @@ struct Display {
     owners: Mutex<Attribution>,
     /// A later attribution of the last frame is due.
     again: AtomicBool,
+    video: OnceLock<video::Subscriptions>,
     stats: Stats,
     capture: Option<PathBuf>,
 }
@@ -127,6 +131,7 @@ impl Display {
             tasks: Mutex::new((Vec::new(), None)),
             owners: Mutex::new(Attribution::default()),
             again: AtomicBool::new(false),
+            video: OnceLock::new(),
             stats: Stats::new(),
             capture,
         }
@@ -228,7 +233,18 @@ impl Display {
         });
     }
 
+    fn display_area(&self) -> layers::Rect {
+        [0, 0, self.info.width as i32, self.info.height as i32]
+    }
+
+    fn video_frames(&self, crop: Option<layers::Rect>) -> video::Frames {
+        self.video
+            .get()
+            .map_or_else(|| video::NONE, |v| v.frames(crop))
+    }
+
     fn capture(&self) {
+        phone_capture::request();
         let last = self.last.lock().unwrap().clone();
         let (Some(path), Some(Shown::Buffer(t))) = (&self.capture, last) else {
             eprintln!("aim-display: nothing to capture");
@@ -254,7 +270,10 @@ impl Display {
         let mut last = self.last.lock().unwrap();
         let targets = self.targets.lock().unwrap().clone();
         let hosts = hosts::present(t, fence.as_ref());
-        if let Some(frame) = self.renderer.present(Some(t), &targets, fence.as_ref()) {
+        if let Some(frame) =
+            self.renderer
+                .present(Some(t), &targets, fence.as_ref(), self.video_frames(None))
+        {
             self.stats.present(frame);
         }
         if let Some(ns) = hosts.wait() {
@@ -281,7 +300,11 @@ impl Display {
         let mut last = self.last.lock().unwrap();
         let again = self.attribute(&mut f);
         let f = Arc::new(f);
-        self.show_layers(&f, fence.as_ref());
+        self.show_layers(
+            &f,
+            fence.as_ref(),
+            self.video_frames(Some(self.display_area())),
+        );
         *last = Some(Shown::Layers(f.clone()));
         drop(last);
         if let Some(fence) = fence {
@@ -297,16 +320,16 @@ impl Display {
     fn show_host_layers(&self, f: LayerFrame) {
         let mut last = self.last.lock().unwrap();
         let f = Arc::new(f);
-        self.show_layers(&f, None);
+        self.show_layers(&f, None, video::NONE);
         *last = Some(Shown::Layers(f));
     }
 
     /// Draw `f` into this process's targets and the window hosts'.
-    fn show_layers(&self, f: &Arc<LayerFrame>, fence: Option<&Fence>) {
+    fn show_layers(&self, f: &Arc<LayerFrame>, fence: Option<&Fence>, video: video::Frames) {
         let mut targets = self.targets.lock().unwrap().clone();
         targets.extend(self.panels.lock().unwrap().iter().cloned());
         let hosts = hosts::present_layers(f, fence);
-        if let Some(frame) = self.renderer.compose(f, &targets, fence) {
+        if let Some(frame) = self.renderer.compose(f, &targets, fence, video) {
             self.stats.present(frame);
         }
         if let Some(ns) = hosts.wait() {
@@ -318,7 +341,7 @@ impl Display {
     /// time (ms) at which to do it again.
     fn attribute(&self, f: &mut LayerFrame) -> Option<i64> {
         let (tasks, front) = self.tasks.lock().unwrap().clone();
-        let display = [0, 0, self.info.width as i32, self.info.height as i32];
+        let display = self.display_area();
         let now = vsync::monotonic_ns() / 1_000_000;
         self.owners
             .lock()
@@ -355,7 +378,7 @@ impl Display {
         let again = self.attribute(&mut f);
         if f.layers != old.layers {
             let f = Arc::new(f);
-            self.show_layers(&f, None);
+            self.show_layers(&f, None, video::NONE);
             *last = Some(Shown::Layers(f.clone()));
             drop(last);
             if self.mode != mode::HEADLESS {
@@ -381,10 +404,10 @@ impl Display {
     fn refresh(&self, targets: &[Target]) {
         match self.last.lock().unwrap().as_ref() {
             Some(Shown::Buffer(t)) => {
-                self.renderer.present(Some(t), targets, None);
+                self.renderer.present(Some(t), targets, None, video::NONE);
             }
             Some(Shown::Layers(f)) => {
-                self.renderer.compose(f, targets, None);
+                self.renderer.compose(f, targets, None, video::NONE);
             }
             None => {}
         }
@@ -588,6 +611,17 @@ fn parse_size(s: &str) -> Option<(u32, u32)> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--probe-profile-layout") {
+        let Some(path) = std::env::args_os().nth(2) else {
+            eprintln!("aim-display: --probe-profile-layout requires a profile");
+            std::process::exit(2)
+        };
+        if let Err(e) = phone::probe(std::path::Path::new(&path)) {
+            eprintln!("aim-display: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // An app's shim bundle runs this binary as that app's window host.
     if let Some(package) = shim::info("AIMPackage") {
         let activity = shim::info("AIMActivity").unwrap_or_default();
@@ -598,6 +632,10 @@ fn main() {
     let (mut socket, mut size, mut capture) = (None, None, None);
     let mut title = "Android".to_string();
     let mut display_mode = mode::DEVICE;
+    let mut refresh_rate = None;
+    let mut video_stream = false;
+    let mut profile_path = None;
+    let mut window_capture = None;
     while let Some(a) = args.next() {
         let mut value = || {
             args.next().unwrap_or_else(|| {
@@ -612,6 +650,25 @@ fn main() {
                     eprintln!("{USAGE}");
                     std::process::exit(2)
                 }))
+            }
+            "--video-stream" => video_stream = true,
+            "--phone-profile" if profile_path.is_none() => {
+                profile_path = Some(PathBuf::from(value()))
+            }
+            "--capture-window" if window_capture.is_none() => {
+                window_capture = Some(PathBuf::from(value()))
+            }
+            "--refresh-rate" => {
+                if refresh_rate.is_some() {
+                    eprintln!("aim-display: duplicate --refresh-rate");
+                    std::process::exit(2)
+                }
+                refresh_rate = Some(
+                    aim_host_display::parse_headless_refresh_rate(&value()).unwrap_or_else(|e| {
+                        eprintln!("aim-display: {e}");
+                        std::process::exit(2)
+                    }),
+                );
             }
             "--title" => title = value(),
             "--mode" => {
@@ -637,11 +694,43 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2)
     };
+    if refresh_rate.is_some() && display_mode != mode::HEADLESS {
+        eprintln!("aim-display: --refresh-rate requires --mode headless");
+        std::process::exit(2)
+    }
     if display_mode == mode::WINDOWS && size.is_some() {
         eprintln!(
             "aim-display: window mode's display is the main screen; --size is for device and headless modes"
         );
         std::process::exit(2)
+    }
+    if let Some(path) = window_capture {
+        if display_mode != mode::DEVICE {
+            eprintln!("aim-display: --capture-window requires device mode");
+            std::process::exit(2)
+        }
+        phone_capture::set_output(std::path::absolute(path).unwrap_or_else(|e| {
+            eprintln!("aim-display: {e}");
+            std::process::exit(2)
+        }));
+    }
+    let profile = profile_path
+        .as_deref()
+        .map(aim_host_display::profile::read)
+        .transpose()
+        .unwrap_or_else(|e| {
+            eprintln!("aim-display: {e}");
+            std::process::exit(2)
+        });
+    if let Some(p) = &profile {
+        if display_mode == mode::WINDOWS {
+            eprintln!("aim-display: fixed phone profiles require device or headless mode");
+            std::process::exit(2);
+        }
+        size = Some((p.width, p.height));
+        if let Some(profile_title) = &p.title {
+            title = profile_title.clone();
+        }
     }
     // SAFETY: a plain signal disposition.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
@@ -660,15 +749,18 @@ fn main() {
             layer: None,
             width,
             height,
-            dpi_x: 160.0,
-            dpi_y: 160.0,
-            density: 160,
+            dpi_x: profile.as_ref().map_or(160., |p| p.xdpi),
+            dpi_y: profile.as_ref().map_or(160., |p| p.ydpi),
+            density: profile.as_ref().map_or(160, |p| p.density),
             number: None,
         }
     } else if display_mode == mode::WINDOWS {
         windows::start(device)
     } else {
-        window::create(size, &title, device)
+        window::create(size, &title, device, profile.as_ref()).unwrap_or_else(|e| {
+            eprintln!("aim-display: {e}");
+            std::process::exit(1)
+        })
     };
     let renderer = Renderer::new(device).unwrap_or_else(|e| {
         eprintln!("aim-display: shader: {e}");
@@ -680,18 +772,21 @@ fn main() {
         .into_iter()
         .collect();
     // The display is black until the first frame.
-    renderer.present(None, &targets, None);
+    renderer.present(None, &targets, None, video::NONE);
 
-    let create_vsync = if display_mode == mode::HEADLESS {
-        vsync::create_headless
-    } else {
-        vsync::create
-    };
-    let period = create_vsync(Box::new(|tick| {
+    let sink = Box::new(|tick| {
         if let Some(d) = DISPLAY.get() {
             d.on_vsync(tick)
         }
-    }))
+    });
+    let period = if display_mode == mode::HEADLESS {
+        vsync::create_headless(
+            sink,
+            refresh_rate.unwrap_or(aim_host_display::DEFAULT_HEADLESS_REFRESH_RATE),
+        )
+    } else {
+        vsync::create(sink)
+    }
     .unwrap_or_else(|e| {
         eprintln!("aim-display: {e}");
         std::process::exit(1)
@@ -723,8 +818,12 @@ fn main() {
         eprintln!("aim-display: {}: {e}", socket.display());
         std::process::exit(1)
     });
+    if video_stream && let Err(e) = video::start(display, &socket) {
+        eprintln!("aim-display: video listener: {e}");
+        std::process::exit(1);
+    }
     println!(
-        "aim-display: {} {}x{} pixels, {:.0}x{:.0} dpi, vsync {} ns, socket {}",
+        "aim-display: {} {}x{} pixels, {:.0}x{:.0} dpi, density {}, vsync {} ns, socket {}",
         win.number.map_or(
             if display_mode == mode::HEADLESS {
                 "headless"
@@ -738,6 +837,7 @@ fn main() {
         win.height,
         win.dpi_x,
         win.dpi_y,
+        win.density,
         period,
         socket.display()
     );

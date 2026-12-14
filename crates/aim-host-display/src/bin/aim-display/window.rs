@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use aim_host_display::profile::Profile;
 use aim_hostcall::display::mode;
 
 use crate::objc::{CGRect, CGSize, Id, Sel, class, class_addMethod, nsstring, sel};
@@ -199,22 +200,39 @@ pub fn metal_layer(device: Id, width: u32, height: u32, scale: f64, gravity: &st
 }
 
 /// Create device mode's window. Main thread only.
-pub fn create(size: Option<(u32, u32)>, title: &str, device: Id) -> Window {
+pub fn create(
+    size: Option<(u32, u32)>,
+    title: &str,
+    device: Id,
+    profile: Option<&Profile>,
+) -> Result<Window, String> {
     let app = send!(class(c"NSApplication"), c"sharedApplication" => Id);
     let screen = send!(class(c"NSScreen"), c"mainScreen" => Id);
     let scale = send!(screen, c"backingScaleFactor" => f64);
     let visible = send!(screen, c"visibleFrame" => CGRect);
     let mut content = send!(class(c"NSWindow"), c"contentRectForFrameRect:styleMask:" => CGRect,
         CGRect = visible, usize = NS_WINDOW_STYLE);
-    if let Some((w, h)) = size {
+    if let Some(p) = profile {
+        let (w, h) = p.outer_size();
+        let fit = (1. / scale)
+            .min(content.size.width / w)
+            .min(content.size.height / h);
+        content.size = CGSize {
+            width: w * fit,
+            height: h * fit,
+        };
+    } else if let Some((w, h)) = size {
         content.size = CGSize {
             width: w as f64 / scale,
             height: h as f64 / scale,
         };
     }
-    let (width, height) = (
-        (content.size.width * scale) as u32,
-        (content.size.height * scale) as u32,
+    let (width, height) = profile.map_or(
+        (
+            (content.size.width * scale) as u32,
+            (content.size.height * scale) as u32,
+        ),
+        |p| (p.width, p.height),
     );
 
     let window = send!(class(c"NSWindow"), c"alloc" => Id);
@@ -233,24 +251,47 @@ pub fn create(size: Option<(u32, u32)>, title: &str, device: Id) -> Window {
         size: content.size,
         ..Default::default()
     });
-    send!(window, c"setContentView:" => (), Id = view);
     send!(view, c"setLayer:" => (), Id = layer);
     send!(view, c"setWantsLayer:" => (), bool = true);
+    let content_view = if let Some(p) = profile {
+        let (w, h) = p.outer_size();
+        send!(window, c"setContentAspectRatio:" => (), CGSize = CGSize {width:w, height:h});
+        if p.frame.is_some() {
+            send!(window, c"setOpaque:" => (), bool = false);
+            let clear = send!(class(c"NSColor"), c"clearColor" => Id);
+            send!(window, c"setBackgroundColor:" => (), Id = clear);
+        }
+        crate::phone::container(
+            CGRect {
+                size: content.size,
+                ..Default::default()
+            },
+            view,
+            layer,
+            p,
+        )?
+    } else {
+        view
+    };
+    send!(window, c"setContentView:" => (), Id = content_view);
     send!(window, c"makeFirstResponder:" => bool, Id = view);
     send!(window, c"setDelegate:" => (), Id = crate::input::window_delegate());
 
     send!(window, c"makeKeyAndOrderFront:" => (), Id = std::ptr::null_mut());
     send!(app, c"activateIgnoringOtherApps:" => (), bool = true);
-    let (dpi_x, dpi_y) = main_display_dpi();
-    Window {
+    let number = send!(window, c"windowNumber" => isize);
+    crate::phone_capture::set_id(number);
+    crate::phone::report();
+    let (dpi_x, dpi_y) = profile.map_or_else(main_display_dpi, |p| (p.xdpi, p.ydpi));
+    Ok(Window {
         layer: Some(layer),
         width,
         height,
         dpi_x,
         dpi_y,
-        density: device_density(scale),
-        number: Some(send!(window, c"windowNumber" => isize)),
-    }
+        density: profile.map_or_else(|| device_density(scale), |p| p.density),
+        number: Some(number),
+    })
 }
 
 /// Run AppKit's event loop. Never returns.

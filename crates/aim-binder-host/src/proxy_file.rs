@@ -30,7 +30,7 @@ struct Registered {
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 
 /// Darwin's kernel socket handles, not a socket type or userspace marker.
-pub(crate) fn socket_identity(fd: RawFd) -> io::Result<(u64, u64)> {
+pub fn socket_identity(fd: RawFd) -> io::Result<(u64, u64)> {
     // SDK sys/proc_info.h: socket_fdinfo, psi.soi_so, psi.soi_proto.pri_un.
     let mut info = [0u8; 792];
     let n = unsafe {

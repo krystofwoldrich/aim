@@ -47,8 +47,8 @@ mod socket_scm;
 mod traffic;
 pub(super) use link_udp::deliver as deliver_link_udp;
 pub(super) use proc_table::{
-    SocketMetadata, metadata as proc_metadata, socket_identity as proc_socket_identity,
-    table as proc_table,
+    SocketMetadata, UnixMetadata, metadata as proc_metadata,
+    socket_identity as proc_socket_identity, table as proc_table, unix_metadata,
 };
 pub(crate) use socket_inode::install as install_socket_receipt;
 pub(crate) use socket_inode::is_socket as is_socket_inode;
@@ -2125,7 +2125,12 @@ fn adopt_received_descriptor(fd: i32) -> Result<(), errno::Errno> {
     };
     match class {
         0 => {
-            fdtab::adopt_untyped(fd);
+            let local_event = get_int(fd, libc::SOL_SOCKET, libc::SO_TYPE)
+                == Some(libc::SOCK_DGRAM)
+                && super::event::adopt_local_scm(fd);
+            if !local_event {
+                fdtab::adopt_untyped(fd);
+            }
             Ok(())
         }
         aim_binder_host::proxy_file::CLASS => {
@@ -2624,13 +2629,17 @@ fn transmit(
         },
         _ => HostControl::default(),
     };
-    let hflags = host_send_flags(flags);
+    let mut hflags = host_send_flags(flags);
     let total = iov_len(iov);
     let ty = s.as_ref().map(|s| s.ty);
     let mut full: Vec<libc::iovec> = Vec::with_capacity(iov.len() + 1);
     let mut hdr = [0u8; FRAME];
     match ty {
-        Some(SockType::SeqPacket) => hdr = header(total as u32, own_cred()),
+        Some(SockType::SeqPacket) => {
+            // The frame marks the record boundary. Darwin rejects MSG_EOR on its stream carrier.
+            hflags &= !libc::MSG_EOR;
+            hdr = header(total as u32, own_cred());
+        }
         Some(SockType::Dgram) => hdr = header(DGRAM_MAGIC, own_cred()),
         _ => {}
     }

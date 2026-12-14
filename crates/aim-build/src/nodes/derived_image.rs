@@ -205,29 +205,28 @@ mod tests {
     }
 
     #[test]
-    fn shell_resources_are_unscanned_and_match_the_consent_asset_path() {
+    fn stock_shell_keeps_the_original_packages_in_their_scan_roots() {
         let manifest = manifest().unwrap();
-        let resources: Vec<_> = manifest
-            .entries
-            .iter()
-            .filter(|e| e.source.as_deref() == Some("target/aim/device-services/shell-res.apk"))
-            .collect();
-        assert_eq!(resources.len(), 1);
-        let path = &resources[0].path;
-        // android-16.0.0_r1 InitAppsHelper.scanSystemDirs scans framework,
-        // app, priv-app and overlay, not the image's static-data usr/share.
-        assert!(std::path::Path::new(path).starts_with("/system/usr/share"));
-        let loader = fs::read_to_string(repo(
-            "java/media-projection/src/dev/aim/mediaprojection/ConsentText.java",
-        ))
-        .unwrap();
-        assert!(loader.contains(&format!("assets.addAssetPath(\"{path}\")")));
-        assert!(
-            manifest
-                .entries
-                .iter()
-                .any(|e| { e.path == "/system_ext/priv-app/SystemUIGoogle" && e.source.is_none() })
-        );
+        for path in [
+            "/system_ext/priv-app/SystemUIGoogle",
+            "/system_ext/priv-app/NexusLauncherRelease",
+            "/system_ext/priv-app/WallpaperPickerGoogleRelease",
+            "/system_ext/priv-app/ThemePicker",
+            "/system_ext/priv-app/QuickAccessWallet",
+            "/system_ext/app/AimHome",
+            "/system_ext/priv-app/AimImageWallpaper",
+            "/system/usr/share/aim/shell-res.apk",
+            "/system_ext/overlay/aim-lightweight-shell-overlay.apk",
+        ] {
+            assert!(
+                !manifest
+                    .entries
+                    .iter()
+                    .any(|e| std::path::Path::new(&e.path).starts_with(path)),
+                "{path}"
+            );
+        }
+        check_apps(&manifest).unwrap();
     }
 
     #[test]

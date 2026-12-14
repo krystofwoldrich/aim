@@ -377,6 +377,10 @@ impl<M: AreaMemory> PropArea<M> {
         fence(Ordering::Release);
         let new_serial = ((value.len() as u32) << 24) | (serial.wrapping_add(1) & 0x00ff_ffff);
         serial_word.store(new_serial, Ordering::Relaxed);
+        // A reader may still be copying the shared backup under the dirty
+        // serial. Publish this clean serial before the next update (even to
+        // a different property) starts overwriting that backup.
+        fence(Ordering::Release);
         new_serial
     }
 
@@ -792,6 +796,9 @@ mod tests {
             .collect();
         assert!(area.add("debug.torn", &values[0]));
         let info = area.find("debug.torn").unwrap();
+        let other_value = [b'x'; PROP_VALUE_MAX - 1];
+        assert!(area.add("debug.other", &other_value));
+        let other = area.find("debug.other").unwrap();
         // SAFETY: the area outlives the reader; the writer is PropArea.
         let reader =
             unsafe { SharedAreaReader::new(area.memory().base(), area.memory().len()) }.unwrap();
@@ -802,6 +809,8 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     i = (i + 1) % values.len();
                     area.update_value(info, &values[i]);
+                    // A second property reuses the area's single dirty backup.
+                    area.update_value(other, &other_value);
                 }
             });
             // Several readers widen the window in which a reader copies the

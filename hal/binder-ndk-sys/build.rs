@@ -11,14 +11,19 @@ use std::path::PathBuf;
 fn main() {
     let binder = aim_paths::aosp().join("frameworks/native/libs/binder");
     let toolchain = aim_paths::ndk_toolchain().expect("the pinned NDK (aim_paths::NDK_VERSION)");
-    // bindgen loads the NDK's own libclang.
+    // Use the same NDK for libclang and for bindgen's C++ header search.
     env::set_var("LIBCLANG_PATH", toolchain.join("lib"));
+    env::set_var("CLANG_PATH", toolchain.join("bin/clang"));
     let variant: &[&str] = if env::var_os("CARGO_FEATURE_SYSTEM").is_some() {
         &[]
     } else {
         &["-D__ANDROID_VENDOR__", "-D__ANDROID_VNDK__"]
     };
     let sysroot = toolchain.join("sysroot");
+    let android_target = match env::var("TARGET").as_deref() {
+        Ok("x86_64-linux-android") => "x86_64-linux-android35",
+        _ => "aarch64-linux-android35",
+    };
     let bindings = bindgen::Builder::default()
         .header(
             binder
@@ -26,13 +31,8 @@ fn main() {
                 .display()
                 .to_string(),
         )
-        .clang_args([
-            "-x",
-            "c++",
-            "-std=c++17",
-            "--target=aarch64-linux-android35",
-            "-DANDROID_PLATFORM",
-        ])
+        .clang_args(["-x", "c++", "-std=c++17", "-DANDROID_PLATFORM"])
+        .clang_arg(format!("--target={android_target}"))
         .clang_args(variant)
         .clang_arg(format!("--sysroot={}", sysroot.display()))
         .clang_arg(format!("-I{}", binder.join("ndk/include_ndk").display()))

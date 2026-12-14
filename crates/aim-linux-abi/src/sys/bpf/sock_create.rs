@@ -118,7 +118,7 @@ impl Program {
                 0x07 | 0x57 | 0x5f | 0x67 | 0x6f | 0x77 | 0x7f | 0x97 | 0xa7 | 0xb7 | 0xbf
                 | 0x63 | 0x61 | 0x71 | 0x79 | 0x95 => {}
                 0x85 if matches!(imm, 1 | 15) => {}
-                0x05 | 0x15 | 0x25 | 0x55 | 0x65 => {
+                0x05 | 0x15 | 0x25 | 0x2d | 0x55 | 0x65 => {
                     let off = i16::from_ne_bytes(i[2..4].try_into().unwrap());
                     if off < 0 || pc + 1 + off as usize >= count {
                         return Err(EINVAL);
@@ -196,10 +196,11 @@ impl Program {
                     }
                 }
                 0x05 => pc += off as usize,
-                0x15 | 0x25 | 0x55 | 0x65 => {
+                0x15 | 0x25 | 0x2d | 0x55 | 0x65 => {
                     let jump = match i[0] {
                         0x15 => r[dst] == imm,
                         0x25 => r[dst] > imm,
+                        0x2d => r[dst] > r[src],
                         0x55 => r[dst] != imm,
                         _ => (r[dst] as i64) > (imm as i64),
                     };
@@ -554,6 +555,27 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_register_jump_compares_both_full_registers() {
+        let program = Program {
+            code: [
+                [0x79, 0x12, 0, 0, 0, 0, 0, 0], // r2 = ctx[0]
+                [0x79, 0x13, 8, 0, 0, 0, 0, 0], // r3 = ctx[1]
+                [0xb7, 0, 0, 0, 1, 0, 0, 0],
+                [0x2d, 0x32, 1, 0, 0, 0, 0, 0], // if r2 > r3, return 1
+                [0xb7, 0, 0, 0, 0, 0, 0, 0],
+                [0x95, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            .concat(),
+            maps: HashMap::new(),
+        };
+        program.validate().unwrap();
+        for (lhs, rhs) in [(0u64, 0u64), (1, 2), (2, 1), (1 << 63, 1), (1, 1 << 63)] {
+            let context = [lhs.to_ne_bytes(), rhs.to_ne_bytes()].concat();
+            assert_eq!(program.run(0, 0, &context), Ok(u64::from(lhs > rhs)));
+        }
+    }
+
+    #[test]
     fn boot_mount_table_finds_cgroup_before_attaching_loader_pin() {
         if fdtab::isolated_kernel_test(
             "sys::bpf::sock_create::tests::boot_mount_table_finds_cgroup_before_attaching_loader_pin",
@@ -766,10 +788,54 @@ mod tests {
         sections
     }
 
-    fn image_program(root: &Path) -> Vec<u8> {
-        image_sections(root)
-            .remove("cgroupsock/inet_create")
-            .unwrap()
+    // Apply NetBpfLoad's R_BPF_64_64 map relocations using the definitions
+    // in the actual image. The socket policy can reference several maps.
+    fn image_socket_program(
+        sections: &HashMap<String, Vec<u8>>,
+    ) -> (Vec<u8>, HashMap<String, i64>) {
+        let mut code = sections["cgroupsock/inet_create"].clone();
+        let mut maps = HashMap::new();
+        let rel = &sections[".relcgroupsock/inet_create"];
+        assert_eq!(rel.len() % 16, 0);
+        for record in rel.chunks_exact(16) {
+            let offset = u64::from_le_bytes(record[..8].try_into().unwrap()) as usize;
+            let info = u64::from_le_bytes(record[8..].try_into().unwrap());
+            assert_eq!(info as u32, 1);
+            let symbol = &sections[".symtab"][(info >> 32) as usize * 24..][..24];
+            let name_at = u32::from_le_bytes(symbol[..4].try_into().unwrap()) as usize;
+            let name = std::ffi::CStr::from_bytes_until_nul(&sections[".strtab"][name_at..])
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let map = maps.entry(name.to_owned()).or_insert_with(|| {
+                let at = u64::from_le_bytes(symbol[8..16].try_into().unwrap()) as usize;
+                let mut attr = [0u32; 38];
+                for (word, bytes) in attr[..5]
+                    .iter_mut()
+                    .zip(sections["maps"][at..at + 20].chunks_exact(4))
+                {
+                    *word = u32::from_le_bytes(bytes.try_into().unwrap());
+                }
+                if name == "uid_permission_map" {
+                    assert_eq!(&attr[..3], &[HASH, 4, 1]);
+                    assert!(attr[3] > 0);
+                    assert_eq!(attr[4], 0);
+                }
+                let mut object_name = [0u8; 16];
+                let len = name.len().min(15);
+                object_name[..len].copy_from_slice(&name.as_bytes()[..len]);
+                for (word, bytes) in attr[7..11].iter_mut().zip(object_name.chunks_exact(4)) {
+                    *word = u32::from_ne_bytes(bytes.try_into().unwrap());
+                }
+                let fd = call(MAP_CREATE, &attr);
+                assert!(fd >= 0, "BPF_MAP_CREATE {name}: {fd}");
+                fd
+            });
+            assert_eq!(code[offset], 0x18);
+            code[offset + 1] = (code[offset + 1] & 15) | 0x10;
+            code[offset + 4..offset + 8].copy_from_slice(&(*map as i32).to_ne_bytes());
+        }
+        (code, maps)
     }
 
     fn load_bind(sections: &HashMap<String, Vec<u8>>, map: i64, section: &str, hook: u32) -> i64 {
@@ -1197,34 +1263,9 @@ mod tests {
         )
         .unwrap();
         let sections = image_sections(&image);
-        let mut code = sections["cgroupsock/inet_create"].clone();
-        // NetBpfLoad::applyRelo resolves the ELF relocation's map symbol,
-        // creates its real definition and writes BPF_PSEUDO_MAP_FD + fd.
-        let rel = &sections[".relcgroupsock/inet_create"];
-        assert_eq!(rel.len(), 16);
-        let offset = u64::from_le_bytes(rel[..8].try_into().unwrap()) as usize;
-        let info = u64::from_le_bytes(rel[8..].try_into().unwrap());
-        assert_eq!(info as u32, 1); // R_BPF_64_64
-        let sym = &sections[".symtab"][(info >> 32) as usize * 24..][..24];
-        let name = u32::from_le_bytes(sym[..4].try_into().unwrap()) as usize;
-        assert!(sections[".strtab"][name..].starts_with(b"uid_permission_map\0"));
-        let value = u64::from_le_bytes(sym[8..16].try_into().unwrap()) as usize;
-        let def = &sections["maps"][value..];
-        // The image's loader passes sizeof(bpf_attr)=152 (also visible at
-        // its BPF_PROG_LOAD syscall site), with all unused fields zero.
+        let (code, maps) = image_socket_program(&sections);
+        let map = maps["uid_permission_map"];
         let mut attr = [0u32; 38];
-        for (word, bytes) in attr[..5].iter_mut().zip(def.chunks_exact(4)) {
-            *word = u32::from_le_bytes(bytes.try_into().unwrap());
-        }
-        assert_eq!(&attr[..5], &[HASH, 4, 1, 4000, 0]);
-        for (word, bytes) in attr[7..11]
-            .iter_mut()
-            .zip(b"uid_permission_\0".chunks_exact(4))
-        {
-            *word = u32::from_ne_bytes(bytes.try_into().unwrap());
-        }
-        let map = call(MAP_CREATE, &attr);
-        assert!(map >= 0, "BPF_MAP_CREATE: {map}");
         // Do not map/lookup/update it in this process before attachment:
         // the loader and netd have separate in-process mapping caches.
         let map_path = c"/sys/fs/bpf/netd_shared/map_netd_uid_permission_map";
@@ -1233,9 +1274,6 @@ mod tests {
         attr[..2].copy_from_slice(&ptr(map_path.as_ptr().cast()));
         attr[2] = map as u32;
         assert_eq!(call(OBJ_PIN, &attr), 0);
-        assert_eq!(code[offset], 0x18);
-        code[offset + 1] = (code[offset + 1] & 15) | 0x10;
-        code[offset + 4..offset + 8].copy_from_slice(&(map as i32).to_ne_bytes());
         let license = &sections["license"];
         let mut log = vec![0u8; 1 << 20];
         attr.fill(0);
@@ -1261,7 +1299,9 @@ mod tests {
         attr[2] = program as u32;
         assert_eq!(call(OBJ_PIN, &attr), 0);
         close(program);
-        close(map);
+        for fd in maps.into_values() {
+            close(fd);
+        }
         let get = [path.as_ptr() as u64, 0u64];
         let program = bpf([OBJ_GET, get.as_ptr() as u64, 16, 0, 0, 0]);
         assert!(program >= 0, "netd BPF_OBJ_GET: {program}");
@@ -1332,28 +1372,20 @@ mod tests {
             "bpf",
         )
         .unwrap();
-        let map = call(MAP_CREATE, &[HASH, 4, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert!(map >= 0);
-        let kernel = Kernel::of(map as i32).unwrap();
+        let (code, maps) = image_socket_program(&image_sections(&image));
+        let map = maps["uid_permission_map"];
         let name = CString::new("/sys/fs/bpf/map-pin").unwrap();
         let pin = [name.as_ptr() as u64, map as u64, 0];
         assert_eq!(bpf([OBJ_PIN, pin.as_ptr() as u64, 24, 0, 0, 0]), 0);
-        close(map);
+        let program = load(&code);
+        assert!(program >= 0, "load: {program}");
+        for fd in maps.into_values() {
+            close(fd);
+        }
         let get = [name.as_ptr() as u64, 0, 0];
         let map = bpf([OBJ_GET, get.as_ptr() as u64, 24, 0, 0, 0]);
         assert!(map >= 0);
-        let mut code = image_program(&image);
-        let mut references = 0;
-        for i in code.chunks_exact_mut(8) {
-            if i[0] == 0x18 {
-                i[1] |= 0x10; // Linux loader's BPF_PSEUDO_MAP_FD relocation
-                i[4..8].copy_from_slice(&(map as i32).to_ne_bytes());
-                references += 1;
-            }
-        }
-        assert_eq!(references, 1);
-        let program = load(&code);
-        assert!(program >= 0, "load: {program}");
+        let kernel = Kernel::of(map as i32).unwrap();
         assert_eq!(attach_at(target, program, false), 0);
         close(program);
         close(map);

@@ -1,11 +1,12 @@
 //! The command line.
 
+use aim_host_display::{DEFAULT_HEADLESS_REFRESH_RATE, parse_headless_refresh_rate};
 use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: aimctl [--data DIR] COMMAND
 
-  start [--windows]     start the guest in the background (one per data directory)
-  run [--windows]       the same in the foreground, until it stops or is stopped
+  start                 start the guest in the background (one per data directory)
+  run                   the same in the foreground, until it stops or is stopped
   stop                  stop the guest
   status                boot state, uptime, CPU, memory and data image usage
   shell [COMMAND...]    a shell in the running guest, or COMMAND run by one
@@ -18,17 +19,75 @@ pub const USAGE: &str = "usage: aimctl [--data DIR] COMMAND
                         the guest's log
 
   --data DIR            the data directory (default: ~/Library/Application Support/aim/data)
+  --windows             one window per app (start/run)
+  --headless            virtual display without windows (start/run)
+  --refresh-rate HZ     headless refresh rate, 1 to 1000 Hz (default: 60)
+  --phone-profile FILE  fix guest resolution and density (device or headless)
+  --video-stream        expose this display as a local H.264 stream
+  --capture-window FILE save the device window as PNG on SIGUSR1
   --image DIR           image root for start/run
   --host-runtime DIR    host programs for start/run
   --userdata DIR        data templates for start/run
   --binder-trace FILE    native Binder diagnostic trace for start/run
   --adb-port PORT        named TCP adb port for start/run (nonzero u16)";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayMode {
+    Device,
+    Windows,
+    Headless(u16),
+}
+
+impl DisplayMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Windows => "windows",
+            Self::Headless(_) => "headless",
+        }
+    }
+
+    /// The display selection that background start passes to its resident run.
+    pub fn run_args(self) -> Vec<String> {
+        match self {
+            Self::Device => vec![],
+            Self::Windows => vec!["--windows".into()],
+            Self::Headless(hz) => {
+                vec!["--headless".into(), "--refresh-rate".into(), hz.to_string()]
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct DisplayOptions {
+    pub profile: Option<PathBuf>,
+    pub capture_window: Option<PathBuf>,
+    pub video_stream: bool,
+}
+
+impl DisplayOptions {
+    // These options have the same names in aimctl run and aim-display.
+    pub fn arguments(&self) -> Vec<std::ffi::OsString> {
+        let mut args = Vec::new();
+        if let Some(path) = &self.profile {
+            args.extend(["--phone-profile".into(), path.into()]);
+        }
+        if let Some(path) = &self.capture_window {
+            args.extend(["--capture-window".into(), path.into()]);
+        }
+        if self.video_stream {
+            args.push("--video-stream".into());
+        }
+        args
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Help,
-    Start { windows: bool },
-    Run { windows: bool },
+    Start(DisplayMode),
+    Run(DisplayMode),
     Stop,
     Status,
     Shell(Vec<String>),
@@ -44,6 +103,7 @@ pub struct Args {
     pub data: Option<PathBuf>,
     pub inputs: crate::inputs::Selection,
     pub command: Command,
+    pub display: DisplayOptions,
 }
 
 fn usage_error(what: String) -> String {
@@ -89,6 +149,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
                     data,
                     inputs,
                     command: Command::Help,
+                    display: DisplayOptions::default(),
                 });
             }
             Some(s) if s.starts_with('-') => {
@@ -98,6 +159,9 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         }
     };
     let (mut windows, mut follow, mut verbatim) = (false, false, false);
+    let mut headless = false;
+    let mut options = DisplayOptions::default();
+    let mut refresh_rate = None;
     let mut rest: Vec<String> = Vec::new();
     while let Some(a) = it.next() {
         if verbatim || (name == "shell" && !rest.is_empty()) {
@@ -132,6 +196,28 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
                 inputs.binder_trace = Some(value(&mut it, "--binder-trace")?);
             }
             "--windows" if matches!(name, "start" | "run") => windows = true,
+            "--headless" if matches!(name, "start" | "run") => headless = true,
+            "--phone-profile" | "--capture-window" if matches!(name, "start" | "run") => {
+                let slot = if a == "--phone-profile" {
+                    &mut options.profile
+                } else {
+                    &mut options.capture_window
+                };
+                if slot.is_some() {
+                    return Err(usage_error(format!("duplicate {a}")));
+                }
+                *slot = Some(value(&mut it, a)?);
+            }
+            "--video-stream" if matches!(name, "start" | "run") => options.video_stream = true,
+            "--refresh-rate" if matches!(name, "start" | "run") => {
+                if refresh_rate.is_some() {
+                    return Err(usage_error("duplicate --refresh-rate".into()));
+                }
+                let hz = it
+                    .next()
+                    .ok_or_else(|| usage_error("--refresh-rate needs a value".into()))?;
+                refresh_rate = Some(parse_headless_refresh_rate(hz)?);
+            }
             "--follow" if name == "logs" => follow = true,
             s if s.starts_with('-') && name != "logs" => {
                 return Err(usage_error(format!("{name}: unknown option {s}")));
@@ -147,9 +233,30 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         [] => Ok(()),
         _ => Err(usage_error(format!("{name} takes no arguments"))),
     };
+    let display = match (windows, headless, refresh_rate) {
+        (true, true, _) => {
+            return Err(usage_error(
+                "--windows and --headless are mutually exclusive".into(),
+            ));
+        }
+        (_, false, Some(_)) => {
+            return Err(usage_error("--refresh-rate requires --headless".into()));
+        }
+        (_, true, hz) => DisplayMode::Headless(hz.unwrap_or(DEFAULT_HEADLESS_REFRESH_RATE)),
+        (true, false, None) => DisplayMode::Windows,
+        (false, false, None) => DisplayMode::Device,
+    };
+    if windows && options.profile.is_some() {
+        return Err(usage_error(
+            "--phone-profile requires device or headless mode".into(),
+        ));
+    }
+    if display != DisplayMode::Device && options.capture_window.is_some() {
+        return Err(usage_error("--capture-window requires device mode".into()));
+    }
     let command = match name {
-        "start" => none(&rest).map(|_| Command::Start { windows })?,
-        "run" => none(&rest).map(|_| Command::Run { windows })?,
+        "start" => none(&rest).map(|_| Command::Start(display))?,
+        "run" => none(&rest).map(|_| Command::Run(display))?,
         "stop" => none(&rest).map(|_| Command::Stop)?,
         "status" => none(&rest).map(|_| Command::Status)?,
         "apps" => none(&rest).map(|_| Command::Apps)?,
@@ -161,7 +268,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         "logs" => Command::Logs { follow, args: rest },
         _ => return Err(usage_error(format!("unknown command {name}"))),
     };
-    if !matches!(command, Command::Start { .. } | Command::Run { .. })
+    if !matches!(command, Command::Start(_) | Command::Run(_))
         && inputs != crate::inputs::Selection::default()
     {
         return Err(usage_error(
@@ -172,6 +279,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         data,
         inputs,
         command,
+        display: options,
     })
 }
 
@@ -196,7 +304,8 @@ mod tests {
                 Args {
                     data: Some("/d".into()),
                     inputs: crate::inputs::Selection::default(),
-                    command: Command::Start { windows: true }
+                    display: DisplayOptions::default(),
+                    command: Command::Start(DisplayMode::Windows)
                 }
             );
         }
@@ -206,9 +315,81 @@ mod tests {
     }
 
     #[test]
+    fn headless_rate_survives_start_to_run() {
+        for (options, hz) in [
+            ("--headless", 60),
+            ("--headless --refresh-rate 1", 1),
+            ("--headless --refresh-rate 60", 60),
+            ("--refresh-rate 90 --headless", 90),
+            ("--headless --refresh-rate 120", 120),
+            ("--headless --refresh-rate 1000", 1000),
+        ] {
+            let Command::Start(mode) = command(&format!("start {options}")) else {
+                panic!()
+            };
+            assert_eq!(mode, DisplayMode::Headless(hz));
+            assert_eq!(
+                command(&format!("run {}", mode.run_args().join(" "))),
+                Command::Run(mode)
+            );
+        }
+        for options in [
+            "--headless --refresh-rate",
+            "--headless --refresh-rate 0",
+            "--headless --refresh-rate 1001",
+            "--headless --refresh-rate 59.94",
+            "--headless --refresh-rate -1",
+            "--headless --refresh-rate +1",
+            "--headless --refresh-rate 60 --refresh-rate 90",
+            "--refresh-rate 90",
+            "--windows --headless",
+        ] {
+            for cmd in ["start", "run"] {
+                assert!(p(&format!("{cmd} {options}")).is_err(), "{cmd} {options}");
+            }
+        }
+        assert!(p("status --headless").is_err());
+    }
+
+    #[test]
+    fn phone_options_survive_background_start() {
+        for options in [
+            "--phone-profile phone.ini --headless --refresh-rate 120 --video-stream",
+            "--capture-window capture.png --phone-profile phone.ini",
+        ] {
+            let start = p(&format!("start {options}")).unwrap();
+            let Command::Start(mode) = start.command else {
+                panic!()
+            };
+            let mut argv = vec!["run".to_string()];
+            argv.extend(mode.run_args());
+            argv.extend(
+                start
+                    .display
+                    .arguments()
+                    .into_iter()
+                    .map(|arg| arg.into_string().unwrap()),
+            );
+            let run = parse(&argv).unwrap();
+            assert_eq!(run.command, Command::Run(mode));
+            assert_eq!(run.display, start.display);
+        }
+        assert!(p("start").unwrap().display.arguments().is_empty());
+        for bad in [
+            "start --windows --phone-profile p",
+            "start --headless --capture-window p",
+            "status --video-stream",
+            "run --phone-profile",
+            "run --phone-profile p --phone-profile q",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn commands() {
-        assert_eq!(command("start"), Command::Start { windows: false });
-        assert_eq!(command("run --windows"), Command::Run { windows: true });
+        assert_eq!(command("start"), Command::Start(DisplayMode::Device));
+        assert_eq!(command("run --windows"), Command::Run(DisplayMode::Windows));
         assert_eq!(command("stop"), Command::Stop);
         assert_eq!(command("apps"), Command::Apps);
         assert_eq!(

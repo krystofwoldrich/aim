@@ -10,7 +10,7 @@ use std::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::{LazyLock, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, Weak},
 };
 #[path = "socket_scm_pipe_token.rs"]
 mod pipe_token;
@@ -166,14 +166,26 @@ impl Endpoint {
         })
     }
 }
+struct ChannelWorker {
+    socket: Weak<UnixStream>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl ChannelWorker {
+    fn join(self) {
+        if self.thread.join().is_err() {
+            eprintln!("socket SCM worker unwound");
+        }
+    }
+}
+
 pub struct Service {
     endpoint: Endpoint,
     directory: std::path::PathBuf,
     identity: (u64, u64),
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    streams: std::sync::Arc<Mutex<Vec<UnixStream>>>,
-    workers: std::sync::Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    workers: Arc<Mutex<Vec<ChannelWorker>>>,
 }
 impl Service {
     pub fn start() -> io::Result<Self> {
@@ -206,10 +218,8 @@ impl Service {
         let stat = std::fs::metadata(&directory)?;
         let identity = (stat.dev(), stat.ino());
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let streams = std::sync::Arc::new(Mutex::new(vec![]));
-        let workers = std::sync::Arc::new(Mutex::new(vec![]));
+        let workers = Arc::new(Mutex::new(Vec::<ChannelWorker>::new()));
         let worker_stop = stop.clone();
-        let worker_streams = streams.clone();
         let worker_handles = workers.clone();
         let uid = endpoint.uid;
         let thread = std::thread::Builder::new()
@@ -231,11 +241,13 @@ impl Service {
                     if worker_stop.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
-                    let retained = match server.try_clone() {
-                        Ok(stream) => stream,
-                        Err(_) => continue,
-                    };
-                    worker_streams.lock().unwrap().push(retained);
+                    let server = Arc::new(server);
+                    // Shutdown can wake a live worker without keeping a completed socket open.
+                    let socket = Arc::downgrade(&server);
+                    let mut workers = worker_handles.lock().unwrap();
+                    for worker in workers.extract_if(.., |worker| worker.thread.is_finished()) {
+                        worker.join();
+                    }
                     if let Ok(handle) = std::thread::Builder::new()
                         .name("socket-scm-control".into())
                         .spawn(move || {
@@ -312,7 +324,10 @@ impl Service {
                             serve_channel(server, _queue_root);
                         })
                     {
-                        worker_handles.lock().unwrap().push(handle);
+                        workers.push(ChannelWorker {
+                            socket,
+                            thread: handle,
+                        });
                     }
                 }
             })?;
@@ -322,7 +337,6 @@ impl Service {
             identity,
             stop,
             thread: Some(thread),
-            streams,
             workers,
         })
     }
@@ -341,13 +355,14 @@ impl Drop for Service {
                 eprintln!("socket SCM listener unwound");
             }
         }
-        for stream in self.streams.lock().unwrap().drain(..) {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
-        for worker in self.workers.lock().unwrap().drain(..) {
-            if worker.join().is_err() {
-                eprintln!("socket SCM worker unwound");
+        let workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        for worker in &workers {
+            if let Some(socket) = worker.socket.upgrade() {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
             }
+        }
+        for worker in workers {
+            worker.join();
         }
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
@@ -464,7 +479,10 @@ fn wait_auth_io(fd: i32, events: i16, deadline: std::time::Instant) -> io::Resul
         }
     }
 }
-fn serve_channel(server: UnixStream, queue_root: aim_storage::socket_queue_root::SocketQueueRoot) {
+fn serve_channel(
+    server: Arc<UnixStream>,
+    queue_root: aim_storage::socket_queue_root::SocketQueueRoot,
+) {
     loop {
         match wait_frame(server.as_raw_fd(), REQUEST, 1000) {
             Ok(()) => {}
@@ -1253,6 +1271,29 @@ pub(crate) mod tests {
         assert!(child.0.wait().unwrap().success());
         println!("{MARKER}");
     }
+    #[test]
+    fn closed_control_channels_reach_eof_while_the_service_stays_up() {
+        let service = Service::start().unwrap();
+        let connect = || {
+            let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&service.endpoint().path));
+            let stream = UnixStream::connect(path).unwrap();
+            authenticate(stream.as_raw_fd(), service.endpoint()).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            stream
+        };
+        let mut active = connect();
+        for _ in 0..4 {
+            let mut completed = connect();
+            completed.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(completed.read(&mut [0]).unwrap(), 0);
+        }
+        live(&active);
+        drop(service);
+        assert_eq!(active.read(&mut [0]).unwrap(), 0);
+    }
+
     #[test]
     fn socket_scm_nonblocking_authentication_sends_one_hello_then_accepts_real_request() {
         let service = Service::start().unwrap();

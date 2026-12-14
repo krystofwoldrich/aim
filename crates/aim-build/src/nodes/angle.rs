@@ -25,6 +25,7 @@ use std::process::Command;
 
 const LOCK: &str = "upstream/angle.lock";
 const ARGS: &str = "upstream/angle-args.gn";
+const GCLIENT: &str = "upstream/angle.gclient";
 const DEPOT_TOOLS: &str = "https://chromium.googlesource.com/chromium/tools/depot_tools.git";
 
 pub fn node() -> Node {
@@ -32,7 +33,7 @@ pub fn node() -> Node {
     Node {
         name: "angle".into(),
         deps: Vec::new(),
-        inputs: vec![repo(LOCK), repo(ARGS)],
+        inputs: vec![repo(LOCK), repo(ARGS), repo(GCLIENT)],
         outputs: vec![out.join("libEGL.dylib"), out.join("libGLESv2.dylib")],
         tools: vec![Tool::Python, Tool::Ninja],
         recipe: 2,
@@ -58,7 +59,7 @@ fn fetch(src: &Path, revision: &str, log: &mut Log) -> Result<(), String> {
     if !depot_tools.exists() {
         log.run(
             Command::new("git")
-                .args(["clone", "-q", DEPOT_TOOLS])
+                .args(["clone", "-q", "--depth=1", DEPOT_TOOLS])
                 .arg(&depot_tools),
         )?;
     }
@@ -88,15 +89,11 @@ fn fetch(src: &Path, revision: &str, log: &mut Log) -> Result<(), String> {
         ],
     )?;
     let path = path_with(&depot_tools);
-    log.run(
-        Command::new("python3")
-            .arg("scripts/bootstrap.py")
-            .current_dir(src)
-            .env("PATH", &path),
-    )?;
+    fs::copy(repo(GCLIENT), src.join(".gclient"))
+        .map_err(|e| format!("configure ANGLE dependencies: {e}"))?;
     log.run(
         Command::new(depot_tools.join("gclient"))
-            .arg("sync")
+            .args(["sync", "--no-history"])
             .current_dir(src)
             .env("PATH", &path),
     )

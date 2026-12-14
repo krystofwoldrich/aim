@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -38,7 +39,7 @@ static void seqpacket_pair_boundaries(void) {
   int type = 0;
   socklen_t len = sizeof type;
   CHECK(getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_SEQPACKET);
-  CHECK(send(sv[0], "hello", 5, 0) == 5);
+  CHECK(send(sv[0], "hello", 5, MSG_EOR) == 5);
   CHECK(write(sv[0], "", 0) == 0);
   CHECK(send(sv[0], "world!", 6, 0) == 6);
   char buf[64];
@@ -258,6 +259,24 @@ static void scm_rights(void) {
   CHECK(recv(moved, buf, sizeof buf, 0) == 3 && recv(moved, buf, sizeof buf, 0) == 3);
   close(moved);
   close(q[0]);
+  // The debugger passes an eventfd over a Unix socket. Both descriptors
+  // must operate on the same counter, including after the sender closes.
+  int event = eventfd(2, EFD_NONBLOCK);
+  CHECK(event >= 0);
+  memcpy(CMSG_DATA(CMSG_FIRSTHDR(&m)), &event, sizeof event);
+  CHECK(sendmsg(sv[0], &m, 0) == 1);
+  rm.msg_controllen = sizeof in;
+  CHECK(recvmsg(sv[1], &rm, 0) == 1);
+  c = CMSG_FIRSTHDR(&rm);
+  CHECK(c && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int)));
+  memcpy(&moved, CMSG_DATA(c), sizeof moved);
+  CHECK(eventfd_write(moved, 3) == 0);
+  eventfd_t count;
+  CHECK(eventfd_read(event, &count) == 0 && count == 5);
+  CHECK(eventfd_write(event, 7) == 0);
+  close(event);
+  CHECK(eventfd_read(moved, &count) == 0 && count == 7);
+  close(moved);
   close(sv[0]);
   close(sv[1]);
 }

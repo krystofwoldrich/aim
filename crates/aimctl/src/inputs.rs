@@ -109,6 +109,17 @@ impl Inputs {
         self.host_runtime.join(name)
     }
 
+    /// A packaged runtime keeps its graphics libraries beside bin/.
+    pub fn graphics(&self) -> (PathBuf, PathBuf) {
+        if let Some(dir) = self.host_runtime.parent().map(|p| p.join("graphics"))
+            && dir.is_dir()
+        {
+            (dir.join("angle"), dir.join("moltenvk"))
+        } else {
+            (aim_paths::angle(), aim_paths::moltenvk())
+        }
+    }
+
     /// The services an app host image starts, one per line (`#` begins a
     /// comment); None for an image that boots Android whole.
     pub fn app_host_services(&self) -> Result<Option<Vec<String>>, String> {

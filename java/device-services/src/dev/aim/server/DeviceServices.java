@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.RemoteException;
 import android.os.ServiceManager;
+import android.os.SystemProperties;
 import android.util.Slog;
 import android.view.IWindowManager;
 
@@ -30,6 +31,8 @@ import java.io.IOException;
  */
 public final class DeviceServices extends SystemService {
     private static final String TAG = "AimDeviceServices";
+    private static final boolean STOCK_SHELL =
+            SystemProperties.getBoolean("ro.vendor.aim.stock_shell", false);
 
     /** The native service host's name in servicemanager. */
     private static final String SERVICE_HOST = "aim.service_host";
@@ -62,9 +65,10 @@ public final class DeviceServices extends SystemService {
     @Override
     public void onBootPhase(int phase) {
         if (phase == PHASE_DEVICE_SPECIFIC_SERVICES_READY) {
-            // Before the home activity starts: every task is organized.
-            fullscreenDisplayArea();
-            WindowShell.start(getContext());
+            if (!STOCK_SHELL) {
+                fullscreenDisplayArea();
+                WindowShell.start(getContext());
+            }
             attachBridge();
         } else if (phase == PHASE_THIRD_PARTY_APPS_CAN_START) {
             mLocation.onThirdPartyAppsCanStart();
@@ -79,7 +83,9 @@ public final class DeviceServices extends SystemService {
 
     @Override
     public void onUserUnlocking(TargetUser user) {
-        dropFreeformLaunchParams(user.getUserIdentifier());
+        if (!STOCK_SHELL) {
+            dropFreeformLaunchParams(user.getUserIdentifier());
+        }
     }
 
     @Override

@@ -17,6 +17,7 @@ mod lockfile;
 mod log;
 mod n2db;
 mod nodes;
+mod package;
 mod stamp;
 mod stop;
 mod storage;
@@ -55,6 +56,7 @@ commands:
            --display-bin FILE --empty-template FILE [--boot-timeout SECONDS]
                          isolated first-boot template from existing inputs;
                          no graph build and no shared template replacement
+  package-macos OUT.tar.gz  archive an existing host, ANGLE and MoltenVK build
   check-service-java DEX STUB_DEX
                          verify linkage and generated transaction codes; no build
   generate-service-aidl regenerate the typed service contract from existing pins;
@@ -198,7 +200,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
             }
             name if matches!(
                 parsed.command.as_str(),
-                "build" | "status" | "clean" | "storage" | "check-service-java"
+                "build" | "status" | "clean" | "storage" | "check-service-java" | "package-macos"
             ) =>
             {
                 parsed.names.push(name.into())
@@ -352,6 +354,14 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
     let args = parse(args)?;
     let options = Options { jobs: args.jobs };
     match args.command.as_str() {
+        "package-macos" => {
+            let [output] = args.names.as_slice() else {
+                return Err("package-macos requires an output archive".into());
+            };
+            let _lock = lock()?;
+            package::macos(Path::new(output)).map_err(|e| e.to_string())?;
+            Ok(ExitCode::SUCCESS)
+        }
         "check-service-java" => {
             if args.names.len() != 2 {
                 return Err("check-service-java requires DEX STUB_DEX".into());

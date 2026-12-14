@@ -69,6 +69,10 @@ pub fn file_state(path: &Path, known: Option<&FileState>) -> FileState {
 /// sha256 over the `shasum -a 256` lines (`<sha256>  ./<path>`) of every
 /// regular file except `.fetched` markers, sorted by path.
 pub fn tree_hash(dir: &Path) -> io::Result<String> {
+    Ok(sha256(manifest(dir)?.as_bytes()))
+}
+
+pub fn manifest(dir: &Path) -> io::Result<String> {
     let mut files = Vec::new();
     walk_files(dir, dir, &mut files)?;
     let mut lines: Vec<(String, PathBuf)> = files
@@ -80,7 +84,7 @@ pub fn tree_hash(dir: &Path) -> io::Result<String> {
     for (name, rel) in lines {
         text.push_str(&format!("{}  {name}\n", sha256_file(&dir.join(rel))?));
     }
-    Ok(sha256(text.as_bytes()))
+    Ok(text)
 }
 
 fn walk_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {

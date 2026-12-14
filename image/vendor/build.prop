@@ -100,4 +100,6 @@ drm.service.enabled=true
 media.mediadrmservice.enable=true
 ro.boot.vendor.overlay.theme=com.android.internal.systemui.navbar.gestural
 camera.enable_landscape_to_portrait=true
+# SystemUI owns the status bar and WMShell in the phone image.
+ro.vendor.aim.stock_shell=true
 # end of file

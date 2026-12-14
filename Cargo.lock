@@ -230,6 +230,7 @@ dependencies = [
  "aim-paths",
  "aim-storage",
  "aim-sync-file",
+ "cc",
  "libc",
 ]
 
@@ -465,6 +466,7 @@ name = "aimctl"
 version = "0.1.0"
 dependencies = [
  "aim-apps",
+ "aim-host-display",
  "aim-paths",
  "aim-process",
  "aim-service-aidl",

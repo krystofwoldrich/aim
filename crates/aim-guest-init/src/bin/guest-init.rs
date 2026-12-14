@@ -1,6 +1,6 @@
 //! `guest-init --image <derived-root> --data <writable-root> --dry-run|--run
 //! [--only svc1,svc2] [--exclude svc1,svc2] [--runtime DIR] [--linux-run PATH]
-//! [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]
+//! [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--phone-profile FILE] [--trace]
 //! [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]]
 //! [--binder-shadow SERVICES --binder-shadow-log FILE] [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]
 //! [--ce-keychain FILE]`
@@ -32,7 +32,7 @@ use aim_guest_init::{Boot, BootOptions, RunMode, boot};
 fn usage() -> ! {
     eprintln!(
         "usage: guest-init --image DIR --data DIR (--dry-run | --run) [--only a,b] [--exclude a,b] [--runtime DIR]\n\
-         \x20                 [--linux-run PATH] [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]\n\
+         \x20                 [--linux-run PATH] [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--phone-profile FILE] [--trace]\n\
          \x20                 [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]] [--binder-shadow a,b --binder-shadow-log FILE]\n\
          \x20                 [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]\n\
          \x20                 [--ce-keychain FILE]\n\
@@ -85,6 +85,7 @@ fn main() {
     let mut exclude = BTreeSet::new();
     let mut linux_run = None;
     let (mut gpu, mut vulkan, mut display) = (None, None, None);
+    let mut phone_profile = None;
     let mut trace = false;
     let mut binder_trace = None;
     let mut binder_capture = Vec::new();
@@ -123,6 +124,7 @@ fn main() {
             "--gpu" => gpu = Some(PathBuf::from(value())),
             "--vulkan" => vulkan = Some(PathBuf::from(value())),
             "--display" => display = Some(PathBuf::from(value())),
+            "--phone-profile" => phone_profile = Some(PathBuf::from(value())),
             "--trace" => trace = true,
             "--binder-trace" => binder_trace = Some(PathBuf::from(value())),
             "--binder-capture" => {
@@ -175,6 +177,7 @@ fn main() {
     options.gpu = gpu;
     options.vulkan = vulkan;
     options.display = display;
+    options.phone_profile = phone_profile;
     options.trace = trace;
     if !binder_capture.is_empty() && binder_trace.is_none() {
         usage();

@@ -121,6 +121,30 @@ impl Drop for EventFd {
     }
 }
 
+/// A Unix socket can pass an eventfd to another thread in this process.
+/// Its backing descriptor is the guest endpoint of the live eventfd's socketpair.
+pub(super) fn adopt_local_scm(fd: i32) -> bool {
+    let Ok((endpoint, peer)) = aim_binder_host::proxy_file::socket_identity(fd) else {
+        return false;
+    };
+    if endpoint == 0 || peer == 0 {
+        return false;
+    }
+    for (_, kind) in fdtab::fds_where(|k| matches!(k, Kind::Event(_))) {
+        let Kind::Event(event) = kind else { continue };
+        // Holding the event keeps its private peer open even if the original
+        // guest fd is concurrently closed and its number reused.
+        let private = event.peer.load(Ordering::Relaxed);
+        if aim_binder_host::proxy_file::socket_identity(private)
+            .is_ok_and(|pair| pair == (peer, endpoint))
+        {
+            fdtab::insert(fd, Kind::Event(event));
+            return true;
+        }
+    }
+    false
+}
+
 /// A read or write's hold on the count ([`EventFd::locked`]).
 struct Locked<'a> {
     _local: MutexGuard<'a, ()>,
